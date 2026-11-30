@@ -158,6 +158,191 @@ if (!class_exists('MPTBM_Function')) {
 		}
 
 		/**
+		 * A visitor-typed booking value (place name, flight number, passenger name...) as plain text.
+		 *
+		 * sanitize_text_field() and wp_strip_all_tags() keep "< div id=...>": PHP's strip_tags() does
+		 * not treat "<" followed by a space as a tag, but wp_kses_post() does, and WooCommerce prints
+		 * visible order item meta through it, so the text became a real element in wp-admin. None of
+		 * these values needs an angle bracket, so every "<" and ">" is dropped. Entities are left as
+		 * they are: location names saved by WordPress keep "&amp;", and route/zone prices match on them.
+		 *
+		 * @param mixed $value Raw (already unslashed) value.
+		 * @return string Single-line text without "<" or ">".
+		 */
+		public static function plain_text($value): string
+		{
+			if (!is_scalar($value)) {
+				return '';
+			}
+			$text = str_replace(array('<', '>'), '', sanitize_text_field((string) $value));
+			return trim((string) preg_replace('/\s+/', ' ', $text));
+		}
+
+		/**
+		 * Multi-line visitor text (a change request, a reason) for order notes, which WooCommerce also
+		 * prints through wp_kses_post(): sanitize_textarea_field() keeps "< div ...>", so no "<" or ">".
+		 *
+		 * @param mixed $value Raw (already unslashed) value.
+		 */
+		public static function plain_textarea($value): string
+		{
+			if (!is_scalar($value)) {
+				return '';
+			}
+			return trim(str_replace(array('<', '>'), '', sanitize_textarea_field((string) $value)));
+		}
+
+		/** Lifetime of the record that a URL came from this site's checkout uploader. */
+		const UPLOAD_URL_RECORD_TTL = 2 * DAY_IN_SECONDS;
+
+		/**
+		 * Remember a URL the checkout uploader (mptbm_file_upload) just returned, so a site whose
+		 * uploads are rewritten to a CDN / offload bucket still accepts it on the order.
+		 */
+		public static function remember_uploaded_file_url($url): void
+		{
+			$url = is_string($url) ? esc_url_raw(trim($url), array('http', 'https')) : '';
+			if ($url !== '') {
+				set_transient('mptbm_upl_' . md5($url), 1, self::UPLOAD_URL_RECORD_TTL);
+			}
+		}
+
+		/**
+		 * A checkout "file" field value, only when it is a file this site's uploader produced: inside
+		 * the uploads folder, or a URL the uploader returned in the last two days. The field is a
+		 * hidden input the browser fills in, so it used to accept any http(s) link, which the order
+		 * screen and the emails then showed staff as the customer's uploaded document.
+		 *
+		 * @param mixed $value Posted or stored value.
+		 * @return string The URL, or '' when it is not one of this site's uploads.
+		 */
+		public static function uploaded_file_url($value): string
+		{
+			if (is_array($value)) {
+				$value = isset($value['url']) ? $value['url'] : reset($value);
+			}
+			$url = is_string($value) ? esc_url_raw(trim($value), array('http', 'https')) : '';
+			if ($url === '' || strpbrk($url, '?#') !== false || false !== strpos((string) wp_parse_url($url, PHP_URL_PATH), '..')) {
+				return '';
+			}
+			$uploads = wp_upload_dir(null, false);
+			$base    = isset($uploads['baseurl']) ? (string) $uploads['baseurl'] : '';
+			$strip   = static function ($link) {
+				return (string) preg_replace('#^https?://#i', '', untrailingslashit((string) $link));
+			};
+			$inside  = $base !== '' && 0 === stripos($strip($url), $strip($base) . '/');
+			$allowed = $inside || (bool) get_transient('mptbm_upl_' . md5($url));
+			/**
+			 * Whether a checkout file URL is accepted as one of this site's uploads.
+			 *
+			 * @param bool   $allowed Default decision.
+			 * @param string $url     The URL.
+			 */
+			return apply_filters('mptbm_checkout_file_url_allowed', $allowed, $url) ? $url : '';
+		}
+
+		/**
+		 * HTML for a checkout file value: a link when it is one of this site's uploads, otherwise the
+		 * stored text (orders saved before the check keep showing what the customer sent, not as a link).
+		 */
+		public static function file_link_html($value): string
+		{
+			$url = self::uploaded_file_url($value);
+			if ($url !== '') {
+				return '<a href="' . esc_url($url) . '" target="_blank" rel="noopener noreferrer">' . esc_html(wp_basename((string) wp_parse_url($url, PHP_URL_PATH))) . '</a>';
+			}
+			if (is_array($value)) {
+				$value = isset($value['url']) ? $value['url'] : reset($value);
+			}
+			return esc_html(self::plain_text($value));
+		}
+
+		/**
+		 * Airport areas from the "Airport Locations" setting: one per line, "latitude, longitude" with
+		 * an optional radius in km (default 3), e.g. "Heathrow | 51.4700, -0.4543 | 4".
+		 *
+		 * @return array<int,array{lat:float,lng:float,km:float}>
+		 */
+		public static function airport_zones(): array
+		{
+			$raw   = (string) MP_Global_Function::get_settings('mptbm_general_settings', 'mptbm_airport_zones', '');
+			$zones = array();
+			foreach (preg_split('/\r\n|\r|\n/', $raw) as $line) {
+				if (!preg_match('/(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)(?:\s*[,|]\s*(\d+(?:\.\d+)?))?/', $line, $m)) {
+					continue;
+				}
+				$lat = (float) $m[1];
+				$lng = (float) $m[2];
+				$km  = isset($m[3]) && $m[3] !== '' ? (float) $m[3] : 3.0;
+				if (abs($lat) <= 90 && abs($lng) <= 180 && $km > 0) {
+					$zones[] = array('lat' => $lat, 'lng' => $lng, 'km' => min($km, 50.0));
+				}
+			}
+			return $zones;
+		}
+
+		/** Whether a point lies inside one of the configured airport areas. */
+		public static function in_airport_zone($coords, ?array $zones = null): bool
+		{
+			$point = self::normalize_coordinates($coords);
+			if (!$point) {
+				return false;
+			}
+			$zones = null === $zones ? self::airport_zones() : $zones;
+			foreach ($zones as $zone) {
+				$d_lat = deg2rad($zone['lat'] - (float) $point['latitude']);
+				$d_lng = deg2rad($zone['lng'] - (float) $point['longitude']);
+				$a     = sin($d_lat / 2) ** 2 + cos(deg2rad((float) $point['latitude'])) * cos(deg2rad($zone['lat'])) * sin($d_lng / 2) ** 2;
+				if (6371.0 * 2 * atan2(sqrt($a), sqrt(1 - $a)) <= $zone['km']) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		/**
+		 * Whether the quoted trip starts or ends at an airport, for the airport surcharge: the place
+		 * name contains an airport word, or the trip's coordinates fall inside an "Airport Locations"
+		 * area. Names alone let a customer skip the fee by typing the address another way ("JFK",
+		 * "Arrivals Hall"); the areas catch those trips. An area can only add the fee, never remove it.
+		 */
+		public static function trip_touches_airport(array $context): bool
+		{
+			if (self::is_airport_location($context['start_place'] ?? '') || self::is_airport_location($context['end_place'] ?? '')) {
+				return true;
+			}
+			$zones = self::airport_zones();
+			if (!$zones) {
+				return false;
+			}
+			return self::in_airport_zone($context['start_coords'] ?? array(), $zones) || self::in_airport_zone($context['end_coords'] ?? array(), $zones);
+		}
+
+		/**
+		 * The display copy of a booking line's item meta value, for wp-admin, emails and the account
+		 * pages. WooCommerce runs the stored value through wp_kses_post(), which turns "< div ...>" into
+		 * a real element. Values saved before plain_text() existed may still hold that markup, so a "<"
+		 * followed by whitespace is shown as text. Real markup this plugin stores (prices, the calendar
+		 * link) never has whitespace after "<" and is left unchanged.
+		 *
+		 * @param mixed $display_value Value WooCommerce prepared.
+		 * @param mixed $meta          The WC_Meta_Data-like object ({key, value}).
+		 * @param mixed $item          The order item.
+		 * @return mixed
+		 */
+		public static function order_item_meta_display_value($display_value, $meta = null, $item = null)
+		{
+			$raw = is_object($meta) && isset($meta->value) ? $meta->value : null;
+			if (!is_string($raw) || !preg_match('/<\s/', $raw)) {
+				return $display_value;
+			}
+			if (!$item instanceof WC_Order_Item || '' === (string) $item->get_meta('_mptbm_id', true)) {
+				return $display_value;
+			}
+			return wp_kses_post((string) preg_replace('/<(?=\s)/', '&lt;', $raw));
+		}
+
+		/**
 		 * Which trip endpoints feed the fare through their coordinates, per search mode.
 		 *
 		 * The fare is measured between coordinates the browser posts, while the order and the
@@ -251,8 +436,8 @@ if (!class_exists('MPTBM_Function')) {
 			if (!$context || empty($context['created_at']) || (time() - (int) $context['created_at']) > HOUR_IN_SECONDS) {
 				return new WP_Error('mptbm_quote_expired', __('Your fare quote expired. Please search for the trip again.', 'ecab-taxi-booking-manager'));
 			}
-			if (strcasecmp(trim((string) $start_place), trim((string) ($context['start_place'] ?? ''))) !== 0
-				|| strcasecmp(trim((string) $end_place), trim((string) ($context['end_place'] ?? ''))) !== 0) {
+			if (strcasecmp(self::plain_text($start_place), self::plain_text($context['start_place'] ?? '')) !== 0
+				|| strcasecmp(self::plain_text($end_place), self::plain_text($context['end_place'] ?? '')) !== 0) {
 				return new WP_Error('mptbm_quote_mismatch', __('Trip details changed. Please search again to receive a verified fare.', 'ecab-taxi-booking-manager'));
 			}
 			if ($price_based && sanitize_key($price_based) !== sanitize_key($context['price_based'] ?? '')) {
@@ -843,6 +1028,9 @@ if (!class_exists('MPTBM_Function')) {
 
 		public static function get_available_quantity($post_id, $start_date, $start_time_formatted = '', $force_single_quantity = false, $trip_duration = 0, $return_datetime = '')
 		{
+			if (self::is_vehicle_in_maintenance($post_id, $start_date)) {
+				return 0;
+			}
 			$total_quantity = $force_single_quantity ? 1 : (int) MP_Global_Function::get_post_info($post_id, 'mptbm_quantity', 1);
 			$available_quantity = $total_quantity;
 
@@ -1089,7 +1277,15 @@ if (!class_exists('MPTBM_Function')) {
                     $initial_price = (float) MP_Global_Function::get_post_info($post_id, 'mptbm_initial_price');
                     $min_price = (float) MP_Global_Function::get_post_info($post_id, 'mptbm_min_price');
                     $return_min_price = MP_Global_Function::get_post_info($post_id, 'mptbm_min_price_return');
-                    $waiting_price = (float) MP_Global_Function::get_post_info($post_id, 'mptbm_waiting_price', 0) * (float) $waiting_time;
+                    $is_airport_pickup = self::is_airport_location($start_place);
+                    $billable_waiting_hours = apply_filters(
+                        'mptbm_effective_waiting_hours',
+                        self::effective_waiting_hours($waiting_time, $is_airport_pickup),
+                        $waiting_time,
+                        $is_airport_pickup,
+                        $post_id
+                    );
+                    $waiting_price = (float) MP_Global_Function::get_post_info($post_id, 'mptbm_waiting_price', 0) * (float) $billable_waiting_hours;
                 }else{
                     $initial_price = 0;
                     $min_price = 0;
@@ -1573,7 +1769,13 @@ if (!class_exists('MPTBM_Function')) {
 			}
 
             if( !empty( $operation_area_type ) && $operation_area_type === 'geo-fence-operation-area-type' ){
-                if (isset($_SESSION['geo_fence_post_' . $post_id])) {
+                $geo_fence_matches = isset($_SESSION['geo_fence_matches_' . $post_id]) && is_array($_SESSION['geo_fence_matches_' . $post_id])
+                    ? $_SESSION['geo_fence_matches_' . $post_id]
+                    : array();
+                $custom_uplift_price = apply_filters('mptbm_apply_geo_fence_uplift_price', null, (float) $price, $post_id, $geo_fence_matches, $search_context);
+                if (null !== $custom_uplift_price) {
+                    $price = (float) $custom_uplift_price;
+                } elseif (isset($_SESSION['geo_fence_post_' . $post_id])) {
                     $session_data = $_SESSION['geo_fence_post_' . $post_id];
                     if (isset($session_data[0])) {
                         if (isset($session_data[1]) && $session_data[1] == 'geo-fence-fixed-price') {
@@ -2264,6 +2466,103 @@ if (!class_exists('MPTBM_Function')) {
 			}
 			
 			return $inside;
+		}
+
+		/**
+		 * Evaluate a single Intercity (geo-fence) Operation Area against pickup/dropoff coordinates.
+		 *
+		 * @param int          $operation_area_id       Operation area post ID.
+		 * @param array|string $start_place_coordinates Pickup coordinates.
+		 * @param array|string $end_place_coordinates   Drop-off coordinates.
+		 * @return array{area_id:int,covers_trip:bool,is_surcharge:bool,amount:float,price_type:string}
+		 */
+		public static function evaluate_geo_fence_area($operation_area_id, $start_place_coordinates, $end_place_coordinates) {
+			$area_id = absint($operation_area_id);
+			$result  = array(
+				'area_id'      => $area_id,
+				'covers_trip'  => false,
+				'is_surcharge' => false,
+				'amount'       => 0.0,
+				'price_type'   => 'geo-fence-fixed-price',
+			);
+
+			if (!$area_id) {
+				return $result;
+			}
+
+			$flat_one  = get_post_meta($area_id, 'mptbm-coordinates-one', true);
+			$flat_two  = get_post_meta($area_id, 'mptbm-coordinates-two', true);
+			$direction = get_post_meta($area_id, 'mptbm-geo-fence-direction', true);
+
+			if (!is_array($flat_one) || !is_array($flat_two) || count($flat_one) < 6 || count($flat_two) < 6) {
+				return $result;
+			}
+
+			$poly_one = array();
+			for ($i = 0; $i + 1 < count($flat_one); $i += 2) {
+				$poly_one[] = array('latitude' => floatval($flat_one[$i]), 'longitude' => floatval($flat_one[$i + 1]));
+			}
+			$poly_two = array();
+			for ($i = 0; $i + 1 < count($flat_two); $i += 2) {
+				$poly_two[] = array('latitude' => floatval($flat_two[$i]), 'longitude' => floatval($flat_two[$i + 1]));
+			}
+
+			$start_coords = is_array($start_place_coordinates) ? $start_place_coordinates : json_decode(stripslashes((string) $start_place_coordinates), true);
+			$end_coords   = is_array($end_place_coordinates) ? $end_place_coordinates : json_decode(stripslashes((string) $end_place_coordinates), true);
+
+			$start_lat = is_array($start_coords) ? ($start_coords['latitude'] ?? $start_coords['lat'] ?? null) : null;
+			$start_lng = is_array($start_coords) ? ($start_coords['longitude'] ?? $start_coords['lng'] ?? null) : null;
+			$end_lat   = is_array($end_coords) ? ($end_coords['latitude'] ?? $end_coords['lat'] ?? null) : null;
+			$end_lng   = is_array($end_coords) ? ($end_coords['longitude'] ?? $end_coords['lng'] ?? null) : null;
+
+			if ($start_lat === null || $start_lng === null || $end_lat === null || $end_lng === null) {
+				return $result;
+			}
+
+			$s_lat = floatval($start_lat);
+			$s_lng = floatval($start_lng);
+			$e_lat = floatval($end_lat);
+			$e_lng = floatval($end_lng);
+
+			$s_in_one = self::point_in_polygon($s_lat, $s_lng, $poly_one);
+			$e_in_one = self::point_in_polygon($e_lat, $e_lng, $poly_one);
+			$s_in_two = self::point_in_polygon($s_lat, $s_lng, $poly_two);
+			$e_in_two = self::point_in_polygon($e_lat, $e_lng, $poly_two);
+
+			$is_surcharge = false;
+			$covers_trip  = false;
+
+			if ($direction === 'geo-fence-one-direction') {
+				if ($s_in_one && $e_in_two) {
+					$is_surcharge = true;
+					$covers_trip  = true;
+				} elseif ($s_in_one && $e_in_one) {
+					$covers_trip = true;
+				}
+			} else {
+				if (($s_in_one && $e_in_two) || ($s_in_two && $e_in_one)) {
+					$is_surcharge = true;
+					$covers_trip  = true;
+				} elseif (($s_in_one && $e_in_one) || ($s_in_two && $e_in_two)) {
+					$covers_trip = true;
+				}
+			}
+
+			$increase_by = get_post_meta($area_id, 'mptbm-geo-fence-increase-price-by', true);
+			if ($increase_by === 'geo-fence-percentage-price') {
+				$amount     = (float) get_post_meta($area_id, 'mptbm-geo-fence-percentage-amount', true);
+				$price_type = 'geo-fence-percentage-price';
+			} else {
+				$amount     = (float) get_post_meta($area_id, 'mptbm-geo-fence-fixed-price-amount', true);
+				$price_type = 'geo-fence-fixed-price';
+			}
+
+			$result['covers_trip']  = $covers_trip;
+			$result['is_surcharge'] = $is_surcharge;
+			$result['amount']       = max(0.0, $amount);
+			$result['price_type']   = $price_type;
+
+			return $result;
 		}
 		
 		/**
@@ -3279,7 +3578,8 @@ if (!class_exists('MPTBM_Function')) {
 		 */
 		public static function verify_place_coordinates($label, $coords): array
 		{
-			$label  = trim(sanitize_text_field((string) $label));
+			// The same text the quote stores, so the name that is checked is the name that is booked.
+			$label  = self::plain_text($label);
 			$coords = self::normalize_coordinates($coords);
 			if ($label === '') {
 				$result = array('verified' => false, 'reason' => 'no_label', 'provider' => '');
@@ -3733,6 +4033,164 @@ if (!class_exists('MPTBM_Function')) {
 				}
 			}
 
+			return false;
+		}
+
+		/**
+		 * Detect whether a pickup location looks like an airport or terminal.
+		 *
+		 * @param string $place Raw pickup address or location label.
+		 * @return bool
+		 */
+		public static function is_airport_location($place) {
+			$place = strtolower(trim((string) $place));
+			if ($place === '') {
+				return false;
+			}
+			$keywords = apply_filters('mptbm_airport_location_keywords', array(
+				'airport',
+				'airfield',
+				'aerodrome',
+				'aeroport',
+				'aeropuerto',
+				'flughafen',
+				'aeroporto',
+				'terminal',
+			));
+			foreach ((array) $keywords as $kw) {
+				if ($kw !== '' && strpos($place, strtolower((string) $kw)) !== false) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		/**
+		 * Deduct configured free waiting grace period (airport or city) from requested waiting hours.
+		 *
+		 * @param float|int $waiting_hours Requested waiting hours.
+		 * @param bool      $is_airport    Whether pickup is at an airport.
+		 * @return float Billable waiting hours (>= 0).
+		 */
+		public static function effective_waiting_hours($waiting_hours, $is_airport = false) {
+			$waiting_hours = max(0.0, (float) $waiting_hours);
+			if ($waiting_hours <= 0.0) {
+				return 0.0;
+			}
+			$key = $is_airport ? 'free_airport_waiting_minutes' : 'free_city_waiting_minutes';
+			$grace_minutes = absint(MP_Global_Function::get_settings('mptbm_general_settings', $key, 0));
+			if ($grace_minutes <= 0) {
+				return $waiting_hours;
+			}
+			return max(0.0, $waiting_hours - ($grace_minutes / 60.0));
+		}
+
+		/**
+		 * Calculate server-authoritative airport & rush booking surcharges.
+		 *
+		 * @param int   $post_id Vehicle ID.
+		 * @param array $context Quote context.
+		 * @return array{airport_fee:float,rush_fee:float,total:float}
+		 */
+		public static function calculate_surcharges($post_id, array $context) {
+			$start = (string) ($context['start_place'] ?? '');
+			$end   = (string) ($context['end_place'] ?? '');
+
+			$airport_fee = 0.0;
+			$cfg_airport = (float) MP_Global_Function::get_settings('mptbm_general_settings', 'airport_pickup_fee', 0);
+			if ($cfg_airport > 0 && self::trip_touches_airport($context)) {
+				$airport_fee = round($cfg_airport, 2);
+			}
+
+			$rush_fee   = 0.0;
+			$rush_hours = (float) MP_Global_Function::get_settings('mptbm_general_settings', 'rush_booking_hours', 0);
+			$cfg_rush   = (float) MP_Global_Function::get_settings('mptbm_general_settings', 'rush_booking_fee', 0);
+			if ($rush_hours > 0 && $cfg_rush > 0) {
+				$pickup_raw = trim((string) ($context['booking_datetime'] ?? ($context['start_date'] ?? '')));
+				// Site-local time: strtotime() read it as UTC (WordPress pins PHP to UTC), so east of
+				// UTC the rush window shrank by the site's offset and those bookings paid no rush fee.
+				$pickup_at  = $pickup_raw !== '' ? date_create_immutable($pickup_raw, wp_timezone()) : false;
+				$pickup_ts  = $pickup_at ? $pickup_at->getTimestamp() : 0;
+				if ($pickup_ts > 0 && ($pickup_ts - time()) <= ($rush_hours * HOUR_IN_SECONDS)) {
+					$rush_fee = round($cfg_rush, 2);
+				}
+			}
+
+			$result = array(
+				'airport_fee' => $airport_fee,
+				'rush_fee'    => $rush_fee,
+				'total'       => round($airport_fee + $rush_fee, 2),
+			);
+			return apply_filters('mptbm_booking_surcharges', $result, $post_id, $context);
+		}
+
+		/**
+		 * Enforce optional minimum/maximum trip distance on distance-based bookings.
+		 *
+		 * @param int    $distance_meters Distance in meters.
+		 * @param string $price_based     Pricing mode.
+		 * @return true|WP_Error
+		 */
+		public static function validate_distance_bounds($distance_meters, $price_based = '') {
+			$price_based = sanitize_key((string) $price_based);
+			if (in_array($price_based, array('manual', 'fixed_zone', 'fixed_zone_dropoff', 'fixed_route', 'fixed_hourly', 'fixed_daily'), true)) {
+				return true;
+			}
+			$min_dist = (float) MP_Global_Function::get_settings('mptbm_general_settings', 'min_trip_distance_km', 0);
+			$max_dist = (float) MP_Global_Function::get_settings('mptbm_general_settings', 'max_trip_distance_km', 0);
+			if ($min_dist <= 0 && $max_dist <= 0) {
+				return true;
+			}
+			$dist_unit = (float) self::distance_in_unit($distance_meters);
+			$unit_lbl  = strtolower(self::distance_unit_label());
+			if ($min_dist > 0 && $dist_unit < $min_dist) {
+				return new WP_Error(
+					'mptbm_distance_too_short',
+					sprintf(esc_html__('Minimum trip distance is %1$s %2$s.', 'ecab-taxi-booking-manager'), $min_dist, $unit_lbl)
+				);
+			}
+			if ($max_dist > 0 && $dist_unit > $max_dist) {
+				return new WP_Error(
+					'mptbm_distance_too_long',
+					sprintf(esc_html__('Maximum online booking distance is %1$s %2$s. Please contact us for a custom quote.', 'ecab-taxi-booking-manager'), $max_dist, $unit_lbl)
+				);
+			}
+			return true;
+		}
+
+		/** Clamp client-provided tip amount to a safe non-negative float. */
+		public static function sanitize_tip_amount($raw) {
+			return round(max(0.0, min(10000.0, (float) $raw)), 2);
+		}
+
+		/**
+		 * Check whether a vehicle is blocked for maintenance / MOT on a given date.
+		 *
+		 * @param int    $post_id  Vehicle ID.
+		 * @param string $date_str Date string (any strtotime-parseable format).
+		 * @return bool
+		 */
+		public static function is_vehicle_in_maintenance($post_id, $date_str) {
+			$post_id = absint($post_id);
+			$ts      = $date_str ? strtotime((string) $date_str) : 0;
+			if (!$post_id || !$ts) {
+				return false;
+			}
+			$day    = gmdate('Y-m-d', $ts);
+			$blocks = get_post_meta($post_id, 'mptbm_maintenance_blocks', true);
+			if (!is_array($blocks)) {
+				return false;
+			}
+			foreach ($blocks as $block) {
+				if (!is_array($block) || empty($block['from'])) {
+					continue;
+				}
+				$from = (string) $block['from'];
+				$to   = !empty($block['to']) ? (string) $block['to'] : $from;
+				if ($day >= $from && $day <= $to) {
+					return true;
+				}
+			}
 			return false;
 		}
 	}

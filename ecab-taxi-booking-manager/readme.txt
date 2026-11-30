@@ -219,6 +219,24 @@ Appneck SDK **does not gather any data by default.** The SDK only starts gatheri
 Learn more about how [Appneck collects and uses this data](https://appneck.com/privacy-policy/).
 
 == Changelog ==
+= 2.2.12 - 2026-11-30 =
+* New: Add chauffeur booking UX, airport grace/fees, rush/distance guards, tipping, and maintenance blocks.
+* New: Add multi-intercity operation area hooks and evaluator.
+* Improvement: Booking form: icon badges are spans, not empty h1 headings.
+* Improvement: Admin management screens: harden taxonomy and CPT managers against notice manager removal.
+* Improvement: Mptbm: allow multi-select for geo fence areas in classic editor.
+* Improvement: Booking text: store visitor place names and trip details as plain text.
+* Improvement: Checkout file fields accept only this site's uploads; airport fee by map area.
+* Improvement: API Documentation: display one-time secret key after generation.
+* Fix: Give the AppNeck SDK instance its own variable name.
+
+= Unreleased - 2026-11-26 =
+* New: Chauffeur booking UX: one-click Swap Pickup & Drop-off button, browser-saved Home/Work addresses, and quick Child/Booster Seat selector (0-4).
+* New: Structured Airport Meet & Greet fields (Flight Number/Airline, Terminal, Nameboard Sign) with airport keyword auto-expand, plus "Booking for someone else" Lead Passenger Name & Phone.
+* New: Free Airport & City Waiting Time grace periods (minutes deducted before paid waiting time applies).
+* New: Server-authoritative Airport/Gate surcharge, Last-Minute/Rush booking surcharge, Min/Max trip distance bounds, and optional Chauffeur Tip/Gratuity selector at booking.
+* New: Per-vehicle Maintenance / MOT date-range blocking (`mptbm_maintenance_blocks`) integrated into availability checks.
+
 = 2.2.11 - 2026-11-19 =
 * Improvement: App bookings: pay only with the order's own, available gateway; harden request handlers.
 * Improvement: WooCommerce counts as active only when WordPress actually loads it.

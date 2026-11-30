@@ -24,6 +24,8 @@ if (!class_exists('MPTBM_Woocommerce')) {
 			add_filter('woocommerce_cart_item_thumbnail', array($this, 'cart_item_thumbnail'), 90, 3);
 			add_filter('woocommerce_get_item_data', array($this, 'get_item_data'), 90, 2);
 			add_filter('woocommerce_hidden_order_itemmeta', array($this, 'hide_internal_item_meta'), 20, 1);
+			// Booking text saved by earlier versions can hold "< div ...>", which kses would print as markup.
+			add_filter('woocommerce_order_item_display_meta_value', array('MPTBM_Function', 'order_item_meta_display_value'), 20, 3);
 			// Replace displayed quantity on order/thank-you using transport quantity meta
 			add_filter('woocommerce_order_item_quantity_html', array($this, 'filter_order_item_quantity'), 10, 2);
 			//************//
@@ -62,8 +64,8 @@ if (!class_exists('MPTBM_Woocommerce')) {
 			if (!$vehicle_id || get_post_type($vehicle_id) !== MPTBM_Function::get_cpt()) {
 				return $passed;
 			}
-			$start = isset($_POST['mptbm_start_place']) ? sanitize_text_field(wp_unslash($_POST['mptbm_start_place'])) : '';
-			$end   = isset($_POST['mptbm_end_place']) ? sanitize_text_field(wp_unslash($_POST['mptbm_end_place'])) : '';
+			$start = isset($_POST['mptbm_start_place']) ? MPTBM_Function::plain_text(wp_unslash($_POST['mptbm_start_place'])) : '';
+			$end   = isset($_POST['mptbm_end_place']) ? MPTBM_Function::plain_text(wp_unslash($_POST['mptbm_end_place'])) : '';
 			$mode  = isset($_POST['mptbm_original_price_base']) ? sanitize_key(wp_unslash($_POST['mptbm_original_price_base'])) : '';
 			$context = MPTBM_Function::get_checkout_search_context($start, $end, $mode);
 			if (is_wp_error($context)) {
@@ -225,8 +227,8 @@ if (!class_exists('MPTBM_Woocommerce')) {
 			$linked_id = MP_Global_Function::get_post_info($product_id, 'link_mptbm_id', $product_id);
 			$post_id = is_string(get_post_status($linked_id)) ? $linked_id : $product_id;
 				if (get_post_type($post_id) == MPTBM_Function::get_cpt()) {
-					$start_place = isset($_POST['mptbm_start_place']) ? sanitize_text_field(wp_unslash($_POST['mptbm_start_place'])) : '';
-					$end_place = isset($_POST['mptbm_end_place']) ? sanitize_text_field(wp_unslash($_POST['mptbm_end_place'])) : '';
+					$start_place = isset($_POST['mptbm_start_place']) ? MPTBM_Function::plain_text(wp_unslash($_POST['mptbm_start_place'])) : '';
+					$end_place = isset($_POST['mptbm_end_place']) ? MPTBM_Function::plain_text(wp_unslash($_POST['mptbm_end_place'])) : '';
 					$context = MPTBM_Function::get_checkout_search_context($start_place, $end_place, $mptbm_original_price_base);
 					if (is_wp_error($context)) {
 						// A taxi line without a verified quote has no fare: never add it.
@@ -241,8 +243,8 @@ if (!class_exists('MPTBM_Woocommerce')) {
 				// Price from the places the search quoted. The posted ones only match them
 				// case-insensitively, while route and zone rows are matched exactly, so a
 				// re-cased name missed every row and priced the trip at 0.
-				$start_place = sanitize_text_field((string) ($context['start_place'] ?? ''));
-				$end_place = sanitize_text_field((string) ($context['end_place'] ?? ''));
+				$start_place = MPTBM_Function::plain_text($context['start_place'] ?? '');
+				$end_place = MPTBM_Function::plain_text($context['end_place'] ?? '');
 				$extra_stop_places = isset($context['extra_stop_places']) && is_array($context['extra_stop_places']) ? $context['extra_stop_places'] : array();
 					$waiting_time = absint($context['waiting_time'] ?? 0);
 					$return       = max(1, absint($context['two_way'] ?? 1));
@@ -277,6 +279,10 @@ if (!class_exists('MPTBM_Woocommerce')) {
 				}
 				
 				// Calculate single-unit transport price
+				$dist_check = MPTBM_Function::validate_distance_bounds($distance, $price_based);
+				if (is_wp_error($dist_check)) {
+					$this->refuse_cart_item($dist_check);
+				}
 				$price = MPTBM_Function::get_price($post_id, $distance, $duration, $start_place, $end_place, $waiting_time, $return, $fixed_hour, $geo_fence_coords);
 				// false (no fare formula for this mode) or a fare of 0 must not become a free booking.
 				$price_check = MPTBM_Function::validate_transport_price($post_id, $price);
@@ -306,21 +312,27 @@ if (!class_exists('MPTBM_Woocommerce')) {
 				foreach ($mptbm_stoppage_selection as $stoppage) {
 					$stoppage_total_price += (float) $stoppage['stoppage_price'];
 				}
-				// Final total: transport plus extra services plus threshold-based base distance price plus extra stops plus stoppages
-				$total_price = $transport_total_price + $extra_total_price + $threshold_base_price + $stop_total_price + $stoppage_total_price;
+				// Final total: transport plus extra services plus threshold-based base distance price plus extra stops plus stoppages plus surcharges & tip
+				$surcharges = MPTBM_Function::calculate_surcharges($post_id, $context);
+				$tip_amount = isset($_POST['mptbm_tip_amount']) ? MPTBM_Function::sanitize_tip_amount(wp_unslash($_POST['mptbm_tip_amount'])) : 0.0;
+				$total_price = $transport_total_price + $extra_total_price + $threshold_base_price + $stop_total_price + $stoppage_total_price + $surcharges['total'] + $tip_amount;
+				$cart_item_data['mptbm_airport_fee'] = $surcharges['airport_fee'];
+				$cart_item_data['mptbm_rush_fee'] = $surcharges['rush_fee'];
+				$cart_item_data['mptbm_tip_amount'] = $tip_amount;
                 
                 
 					$cart_item_data['mptbm_date'] = $booking_date;
 				$cart_item_data['mptbm_taxi_return'] = $return;
 				$cart_item_data['mptbm_waiting_time'] = $waiting_time;
-				$cart_item_data['mptbm_start_place'] = wp_strip_all_tags($this->resolve_location_name_static($start_place));
-			$cart_item_data['mptbm_end_place'] = wp_strip_all_tags($this->resolve_location_name_static($end_place));
+				// Plain text: wp_strip_all_tags() kept "< div ...>", which order screens print as markup.
+				$cart_item_data['mptbm_start_place'] = MPTBM_Function::plain_text($this->resolve_location_name_static($start_place));
+			$cart_item_data['mptbm_end_place'] = MPTBM_Function::plain_text($this->resolve_location_name_static($end_place));
 			
 			// Store extra stops (ordered, one or more) if the setting is enabled and any were provided
 			$extra_stop_enabled = MP_Global_Function::get_settings('mptbm_general_settings', 'mptbm_extra_stop_between_pickup_dropoff', 'no');
 			if ($extra_stop_enabled === 'yes' && !empty($extra_stop_places)) {
 				$cart_item_data['mptbm_extra_stop_places'] = array_map(function ($stop) {
-					return wp_strip_all_tags($this->resolve_location_name_static($stop));
+					return MPTBM_Function::plain_text($this->resolve_location_name_static($stop));
 				}, $extra_stop_places);
 			}
 			
@@ -358,7 +370,13 @@ if (!class_exists('MPTBM_Woocommerce')) {
 			if ($pro_active && $enable_max_hand_luggage_filter === 'yes') {
 				$max_hand_luggage = isset($_POST['mptbm_max_hand_luggage']) ? absint($_POST['mptbm_max_hand_luggage']) : 0;
 				$cart_item_data['mptbm_hand_luggage'] = $max_hand_luggage;
-			}	
+			}
+			$cart_item_data['mptbm_child_seats'] = isset($_POST['mptbm_child_seats']) ? min(4, absint($_POST['mptbm_child_seats'])) : 0;
+			$cart_item_data['mptbm_flight_number'] = isset($_POST['mptbm_flight_number']) ? MPTBM_Function::plain_text(wp_unslash($_POST['mptbm_flight_number'])) : '';
+			$cart_item_data['mptbm_airport_terminal'] = isset($_POST['mptbm_airport_terminal']) ? MPTBM_Function::plain_text(wp_unslash($_POST['mptbm_airport_terminal'])) : '';
+			$cart_item_data['mptbm_nameboard_text'] = isset($_POST['mptbm_nameboard_text']) ? MPTBM_Function::plain_text(wp_unslash($_POST['mptbm_nameboard_text'])) : '';
+			$cart_item_data['mptbm_lead_passenger_name'] = isset($_POST['mptbm_lead_passenger_name']) ? MPTBM_Function::plain_text(wp_unslash($_POST['mptbm_lead_passenger_name'])) : '';
+			$cart_item_data['mptbm_lead_passenger_phone'] = isset($_POST['mptbm_lead_passenger_phone']) ? MPTBM_Function::plain_text(wp_unslash($_POST['mptbm_lead_passenger_phone'])) : '';	
 				// End modification
 				if ($return > 1 && MP_Global_Function::get_settings('mptbm_general_settings', 'enable_return_in_different_date') == 'yes') {
 					$return_target_date = sanitize_text_field($context['return_date'] ?? '');
@@ -523,8 +541,9 @@ if (!class_exists('MPTBM_Woocommerce')) {
 				$original_price_based = isset($values['original_price_based']) ? $values['original_price_based'] : '';
 				$disable_dropoff_hourly = MP_Global_Function::get_settings('mptbm_general_settings', 'disable_dropoff_hourly', 'enable');
 				$date = isset($values['mptbm_date']) ? $values['mptbm_date'] : '';
-				$start_location = isset($values['mptbm_start_place']) ? $values['mptbm_start_place'] : '';
-				$end_location = isset($values['mptbm_end_place']) ? $values['mptbm_end_place'] : '';
+				// Plain text again here: a cart saved by an earlier version may still hold markup.
+				$start_location = isset($values['mptbm_start_place']) ? MPTBM_Function::plain_text($values['mptbm_start_place']) : '';
+				$end_location = isset($values['mptbm_end_place']) ? MPTBM_Function::plain_text($values['mptbm_end_place']) : '';
 				$item->add_meta_data(mptbm_get_translation('pickup_location_label', __('Pickup Location', 'ecab-taxi-booking-manager')), $start_location);
 				if (!($original_price_based === 'fixed_hourly' && $disable_dropoff_hourly === 'disable')) {
 					$item->add_meta_data(mptbm_get_translation('dropoff_location_label', __('Drop-Off Location', 'ecab-taxi-booking-manager')), $end_location);
@@ -538,7 +557,7 @@ if (!class_exists('MPTBM_Woocommerce')) {
 			
 				// Add extra stops (one or more, in order) if the setting is enabled and any exist
 				$extra_stop_enabled = MP_Global_Function::get_settings('mptbm_general_settings', 'mptbm_extra_stop_between_pickup_dropoff', 'no');
-				$extra_stop_locations = isset($values['mptbm_extra_stop_places']) ? (array) $values['mptbm_extra_stop_places'] : [];
+				$extra_stop_locations = isset($values['mptbm_extra_stop_places']) ? array_values(array_filter(array_map(array('MPTBM_Function', 'plain_text'), (array) $values['mptbm_extra_stop_places']))) : [];
 
 				if ($extra_stop_enabled === 'yes' && !empty($extra_stop_locations)) {
 					$item->add_meta_data(mptbm_get_translation('extra_stop_location_label', __('Extra Stops', 'ecab-taxi-booking-manager')), implode(', ', $extra_stop_locations));
@@ -632,6 +651,51 @@ if (!class_exists('MPTBM_Woocommerce')) {
 				$hand_luggage = isset($values['mptbm_hand_luggage']) ? absint($values['mptbm_hand_luggage']) : 0;
 				$item->add_meta_data(mptbm_get_translation('number_of_hand_luggage_label', __('Number of Hand Luggage', 'ecab-taxi-booking-manager')), $hand_luggage);
 				$item->add_meta_data('_mptbm_hand_luggage', $hand_luggage);
+			}
+			$child_seats = isset($values['mptbm_child_seats']) ? absint($values['mptbm_child_seats']) : 0;
+			if ($child_seats > 0) {
+				$item->add_meta_data(esc_html__('Child / Booster Seats', 'ecab-taxi-booking-manager'), $child_seats);
+				$item->add_meta_data('_mptbm_child_seats', $child_seats);
+			}
+			$flight_number = isset($values['mptbm_flight_number']) ? MPTBM_Function::plain_text($values['mptbm_flight_number']) : '';
+			if ($flight_number !== '') {
+				$item->add_meta_data(esc_html__('Flight Number', 'ecab-taxi-booking-manager'), $flight_number);
+				$item->add_meta_data('_mptbm_flight_number', $flight_number);
+			}
+			$airport_terminal = isset($values['mptbm_airport_terminal']) ? MPTBM_Function::plain_text($values['mptbm_airport_terminal']) : '';
+			if ($airport_terminal !== '') {
+				$item->add_meta_data(esc_html__('Terminal', 'ecab-taxi-booking-manager'), $airport_terminal);
+				$item->add_meta_data('_mptbm_airport_terminal', $airport_terminal);
+			}
+			$nameboard_text = isset($values['mptbm_nameboard_text']) ? MPTBM_Function::plain_text($values['mptbm_nameboard_text']) : '';
+			if ($nameboard_text !== '') {
+				$item->add_meta_data(esc_html__('Nameboard Sign', 'ecab-taxi-booking-manager'), $nameboard_text);
+				$item->add_meta_data('_mptbm_nameboard_text', $nameboard_text);
+			}
+			$lead_name = isset($values['mptbm_lead_passenger_name']) ? MPTBM_Function::plain_text($values['mptbm_lead_passenger_name']) : '';
+			if ($lead_name !== '') {
+				$item->add_meta_data(esc_html__('Lead Passenger Name', 'ecab-taxi-booking-manager'), $lead_name);
+				$item->add_meta_data('_mptbm_lead_passenger_name', $lead_name);
+			}
+			$lead_phone = isset($values['mptbm_lead_passenger_phone']) ? MPTBM_Function::plain_text($values['mptbm_lead_passenger_phone']) : '';
+			if ($lead_phone !== '') {
+				$item->add_meta_data(esc_html__('Lead Passenger Phone', 'ecab-taxi-booking-manager'), $lead_phone);
+				$item->add_meta_data('_mptbm_lead_passenger_phone', $lead_phone);
+			}
+			$airport_fee = isset($values['mptbm_airport_fee']) ? (float) $values['mptbm_airport_fee'] : 0.0;
+			if ($airport_fee > 0) {
+				$item->add_meta_data(esc_html__('Airport Surcharge', 'ecab-taxi-booking-manager'), wp_strip_all_tags(wc_price($airport_fee)));
+				$item->add_meta_data('_mptbm_airport_fee', $airport_fee);
+			}
+			$rush_fee = isset($values['mptbm_rush_fee']) ? (float) $values['mptbm_rush_fee'] : 0.0;
+			if ($rush_fee > 0) {
+				$item->add_meta_data(esc_html__('Rush Booking Fee', 'ecab-taxi-booking-manager'), wp_strip_all_tags(wc_price($rush_fee)));
+				$item->add_meta_data('_mptbm_rush_fee', $rush_fee);
+			}
+			$tip_amount = isset($values['mptbm_tip_amount']) ? (float) $values['mptbm_tip_amount'] : 0.0;
+			if ($tip_amount > 0) {
+				$item->add_meta_data(esc_html__('Chauffeur Tip', 'ecab-taxi-booking-manager'), wp_strip_all_tags(wc_price($tip_amount)));
+				$item->add_meta_data('_mptbm_tip_amount', $tip_amount);
 			}	
 
 				if ($return && $return > 1) {
@@ -1755,6 +1819,10 @@ if (!class_exists('MPTBM_Woocommerce')) {
 				if ($type === 'checkbox') {
 					$value = isset($_POST[$key]) ? array_map('sanitize_text_field', (array)$_POST[$key]) : array();
 					update_post_meta($order_id, $key, $value);
+				} elseif ($type === 'file') {
+					// Only a file this site's uploader produced; the hidden input could carry any link.
+					$value = isset($_POST[$key]) ? MPTBM_Function::uploaded_file_url(wp_unslash($_POST[$key])) : '';
+					update_post_meta($order_id, $key, $value);
 				} else {
 					$value = isset($_POST[$key]) ? sanitize_text_field($_POST[$key]) : '';
 					update_post_meta($order_id, $key, $value);
@@ -1800,9 +1868,7 @@ if (!class_exists('MPTBM_Woocommerce')) {
 						continue;
 					}
 					if ($type === 'file') {
-						$file_url = esc_url((string) $value);
-						$file_name = basename($file_url);
-						$entries[$key] = array('label' => $label, 'value' => '<a href="' . $file_url . '" target="_blank" rel="noopener">' . esc_html($file_name) . '</a>');
+						$entries[$key] = array('label' => $label, 'value' => MPTBM_Function::file_link_html($value));
 					} elseif (is_array($value)) {
 						$entries[$key] = array('label' => $label, 'value' => implode(', ', array_map('esc_html', $value)));
 					} else {
@@ -1888,9 +1954,7 @@ if (!class_exists('MPTBM_Woocommerce')) {
 				$value = get_post_meta($order->get_id(), $key, true);
 				if ($value !== '' && $value !== null) {
 					if ($type === 'file') {
-						$file_url = esc_url((string)$value);
-						$file_name = basename((string)$file_url);
-						$custom_fields[$key] = array('label' => $label, 'value' => '<a href="' . $file_url . '" target="_blank" rel="noopener">' . esc_html($file_name) . '</a>');
+						$custom_fields[$key] = array('label' => $label, 'value' => MPTBM_Function::file_link_html($value));
 					} else if (is_array($value)) {
 						$value = implode(', ', array_map(function($v){ return esc_html((string)$v); }, $value));
 						$custom_fields[$key] = array('label' => $label, 'value' => $value);
@@ -1954,9 +2018,7 @@ if (!class_exists('MPTBM_Woocommerce')) {
 				$value = get_post_meta($order->get_id(), $key, true);
 				if ($value !== '' && $value !== null) {
 					if ($type === 'file') {
-						$file_url = esc_url((string)$value);
-						$file_name = basename((string)$file_url);
-						$custom_fields[$key] = array('label' => $label, 'value' => '<a href="' . $file_url . '" target="_blank" rel="noopener">' . esc_html($file_name) . '</a>');
+						$custom_fields[$key] = array('label' => $label, 'value' => MPTBM_Function::file_link_html($value));
 					} else if (is_array($value)) {
 						$value = implode(', ', array_map(function($v){ return esc_html((string)$v); }, $value));
 						$custom_fields[$key] = array('label' => $label, 'value' => $value);
@@ -2074,6 +2136,8 @@ if (!class_exists('MPTBM_Woocommerce')) {
 			}
 
 			set_transient($rate_key, $upload_count + 1, 10 * MINUTE_IN_SECONDS);
+			// The order only accepts file URLs this uploader produced (MPTBM_Function::uploaded_file_url()).
+			MPTBM_Function::remember_uploaded_file_url($upload['url']);
 			wp_send_json_success(array(
 				'url'  => esc_url_raw($upload['url']),
 				'name' => sanitize_file_name(basename($upload['file'])),

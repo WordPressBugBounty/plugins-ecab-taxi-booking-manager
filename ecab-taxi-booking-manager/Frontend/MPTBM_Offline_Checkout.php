@@ -212,8 +212,8 @@
 						return $this->error_html(esc_html__('Please enter a valid name and email address.', 'ecab-taxi-booking-manager'));
 					}
 
-					$start_place = isset($_POST['mptbm_start_place']) ? sanitize_text_field(wp_unslash($_POST['mptbm_start_place'])) : '';
-					$end_place   = isset($_POST['mptbm_end_place']) ? sanitize_text_field(wp_unslash($_POST['mptbm_end_place'])) : '';
+					$start_place = isset($_POST['mptbm_start_place']) ? MPTBM_Function::plain_text(wp_unslash($_POST['mptbm_start_place'])) : '';
+					$end_place   = isset($_POST['mptbm_end_place']) ? MPTBM_Function::plain_text(wp_unslash($_POST['mptbm_end_place'])) : '';
 					$price_based = isset($_POST['mptbm_original_price_base']) ? sanitize_key(wp_unslash($_POST['mptbm_original_price_base'])) : '';
 					$context     = MPTBM_Function::get_checkout_search_context($start_place, $end_place, $price_based);
 					if (is_wp_error($context)) {
@@ -255,8 +255,8 @@
 			private function get_total_price($post_id, array $context) {
 				$distance = absint($context['distance'] ?? 0);
 				$duration = absint($context['duration'] ?? 0);
-				$start    = sanitize_text_field($context['start_place'] ?? '');
-				$end      = sanitize_text_field($context['end_place'] ?? '');
+				$start    = MPTBM_Function::plain_text($context['start_place'] ?? '');
+				$end      = MPTBM_Function::plain_text($context['end_place'] ?? '');
 				$waiting  = absint($context['waiting_time'] ?? 0);
 				$two_way  = max(1, absint($context['two_way'] ?? 1));
 				$fixed    = max(0, (float) ($context['fixed_time'] ?? 0));
@@ -273,6 +273,10 @@
 					}
 				}
 
+				$dist_check = MPTBM_Function::validate_distance_bounds($distance, $price_based);
+				if (is_wp_error($dist_check)) {
+					return $dist_check;
+				}
 				$price     = MPTBM_Function::get_price($post_id, $distance, $duration, $start, $end, $waiting, $two_way, $fixed, $geo_coords);
 				// false (no fare formula for this mode) or a fare of 0 must not become a free booking.
 				$price_check = MPTBM_Function::validate_transport_price($post_id, $price);
@@ -292,6 +296,10 @@
 				foreach ($this->posted_stoppages($post_id) as $stoppage) {
 					$raw_price += (float) $stoppage['stoppage_price'];
 				}
+				$surcharges = MPTBM_Function::calculate_surcharges($post_id, $context);
+				$raw_price += (float) $surcharges['total'];
+				$tip_amount = isset($_POST['mptbm_tip_amount']) ? MPTBM_Function::sanitize_tip_amount(wp_unslash($_POST['mptbm_tip_amount'])) : 0.0;
+				$raw_price += $tip_amount;
 
 				return $raw_price;
 			}
@@ -348,8 +356,9 @@
 
 			/** Booking meta, matching the schema the WooCommerce flow writes. */
 			private function build_booking_meta($post_id, $quantity, $unit_price, $total, $name, $email, $phone, array $context): array {
+				// Visitor text (flight number, passenger name...) as plain text, like the WooCommerce flow.
 				$post_value = function ($key, $default = '') {
-					return isset($_POST[$key]) ? sanitize_text_field(wp_unslash($_POST[$key])) : $default;
+					return isset($_POST[$key]) ? MPTBM_Function::plain_text(wp_unslash($_POST[$key])) : $default;
 				};
 
 				$meta = array(
@@ -359,9 +368,9 @@
 					// mptbm_original_price_based filter in MPTBM_Function::get_price().
 					'mptbm_original_price_base'         => sanitize_key($context['price_based'] ?? ''),
 					'mptbm_date'                        => sanitize_text_field($context['booking_datetime'] ?? ($context['start_date'] ?? '')),
-					'mptbm_start_place'                 => sanitize_text_field($context['start_place'] ?? ''),
-					'mptbm_end_place'                   => sanitize_text_field($context['end_place'] ?? ''),
-					'mptbm_extra_stop_place'            => implode(', ', (array) ($context['extra_stop_places'] ?? array())),
+					'mptbm_start_place'                 => MPTBM_Function::plain_text($context['start_place'] ?? ''),
+					'mptbm_end_place'                   => MPTBM_Function::plain_text($context['end_place'] ?? ''),
+					'mptbm_extra_stop_place'            => implode(', ', array_filter(array_map(array('MPTBM_Function', 'plain_text'), (array) ($context['extra_stop_places'] ?? array())))),
 					'mptbm_waiting_time'                => absint($context['waiting_time'] ?? 0),
 					'mptbm_taxi_return'                 => max(1, absint($context['two_way'] ?? 1)),
 					'mptbm_fixed_hours'                 => max(0, (float) ($context['fixed_time'] ?? 0)),
@@ -394,6 +403,27 @@
 				}
 				if (isset($_POST['mptbm_passengers'])) {
 					$meta['mptbm_passengers'] = absint($_POST['mptbm_passengers']);
+				}
+				$child_seats = isset($_POST['mptbm_child_seats']) ? min(4, absint($_POST['mptbm_child_seats'])) : 0;
+				if ($child_seats > 0) {
+					$meta['mptbm_child_seats'] = $child_seats;
+				}
+				foreach (array('mptbm_flight_number', 'mptbm_airport_terminal', 'mptbm_nameboard_text', 'mptbm_lead_passenger_name', 'mptbm_lead_passenger_phone') as $chauffeur_key) {
+					$val = $post_value($chauffeur_key);
+					if ($val !== '') {
+						$meta[$chauffeur_key] = $val;
+					}
+				}
+				$surcharges = MPTBM_Function::calculate_surcharges($post_id, $context);
+				if ($surcharges['airport_fee'] > 0) {
+					$meta['mptbm_airport_fee'] = $surcharges['airport_fee'];
+				}
+				if ($surcharges['rush_fee'] > 0) {
+					$meta['mptbm_rush_fee'] = $surcharges['rush_fee'];
+				}
+				$tip_amount = isset($_POST['mptbm_tip_amount']) ? MPTBM_Function::sanitize_tip_amount(wp_unslash($_POST['mptbm_tip_amount'])) : 0.0;
+				if ($tip_amount > 0) {
+					$meta['mptbm_tip_amount'] = $tip_amount;
 				}
 
 				return apply_filters('add_mptbm_booking_data', $meta, $post_id);
